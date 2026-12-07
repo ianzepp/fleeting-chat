@@ -21,6 +21,7 @@ import {
   getEncryptionKey,
   storeKeyCheck,
 } from "./crypto-at-rest.js";
+import { MAX_TTL_SECONDS } from "./store.js";
 import type {
   AbuseReport,
   AgentChallengeRecord,
@@ -336,9 +337,13 @@ export function attachStorage(store: Store, kv: KvStorage, now = Date.now()): vo
         if (now < rec.expiresAt) store.agentChallenges.set(rec.challenge, rec);
         break;
       }
-      case "used":
-        store.usedChannelIds.set(id, v as number);
+      case "used": {
+        const issuedAt = v as number;
+        if (now < issuedAt + MAX_TTL_SECONDS * 1000) {
+          store.usedChannelIds.set(id, issuedAt);
+        }
         break;
+      }
       case "block":
         store.blocks.set(id, v as RoomBlock);
         break;

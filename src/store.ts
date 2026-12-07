@@ -277,11 +277,39 @@ export class Store {
   }
 
   /** Forget ids older than any channel could still be alive. */
-  pruneChannelIds(now = Date.now()): void {
+  pruneChannelIds(now = Date.now()): boolean {
     const cutoff = now - MAX_TTL_SECONDS * 1000;
+    let removed = false;
     for (const [id, issuedAt] of this.usedChannelIds) {
-      if (issuedAt < cutoff) this.usedChannelIds.delete(id);
+      if (issuedAt <= cutoff) {
+        this.usedChannelIds.delete(id);
+        removed = true;
+      }
     }
+    return removed;
+  }
+
+  /** Earliest timestamp (ms) at which any persisted record expires, or null if
+   *  nothing in the store has an expiry. Used to arm the Durable Object alarm
+   *  only when there is actual work to sweep. */
+  nextExpiryAt(): number | null {
+    let earliest = Infinity;
+    const consider = (ts: number) => {
+      if (ts < earliest) earliest = ts;
+    };
+    for (const ch of this.channels.values()) {
+      consider(ch.absoluteExpiresAt);
+      consider(ch.idleExpiresAt);
+      for (const f of ch.files.values()) consider(f.expiresAt);
+    }
+    for (const rec of this.tokens.values()) consider(rec.expiresAt);
+    for (const rec of this.challenges.values()) consider(rec.expiresAt);
+    for (const rec of this.agentTokens.values()) consider(rec.expiresAt);
+    for (const rec of this.agentChallenges.values()) consider(rec.expiresAt);
+    for (const report of this.reports.values()) consider(report.expiresAt);
+    const usedTtlMs = MAX_TTL_SECONDS * 1000;
+    for (const issuedAt of this.usedChannelIds.values()) consider(issuedAt + usedTtlMs);
+    return Number.isFinite(earliest) ? earliest : null;
   }
 
   isExpired(ch: Channel, now = Date.now()): boolean {
@@ -420,7 +448,7 @@ export class Store {
     for (const [ip, win] of this.ipRate) {
       if (now - win.start >= 60_000) this.ipRate.delete(ip);
     }
-    this.pruneChannelIds(now);
+    const usedChanged = this.pruneChannelIds(now);
     let reportsChanged = false;
     for (const [id, report] of this.reports) {
       if (now >= report.expiresAt) {
@@ -428,7 +456,7 @@ export class Store {
         reportsChanged = true;
       }
     }
-    if (authChanged || reportsChanged) this.markDirty();
+    if (authChanged || reportsChanged || usedChanged) this.markDirty();
   }
 }
 

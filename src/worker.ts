@@ -8,13 +8,15 @@ import { attachStorage, flushStore } from "./persist.js";
 import { store } from "./store.js";
 import LLMS_TXT from "../llms.txt";
 
-/** Expired channels, tokens and reports are dropped lazily on access; this sweep
- *  removes the rest from storage. */
-const SWEEP_INTERVAL_MS = 60_000;
+/** Minimum delay when an item is already due, avoiding tight re-arm loops. */
+const MIN_ALARM_DELAY_MS = 1_000;
+/** Forward slack so frequent idle-TTL touch updates don't rewrite setAlarm() on
+ *  every poll; earlier expiries still reschedule immediately. */
+const RESCHEDULE_FORWARD_SLACK_MS = 60_000;
 
 export class FleetingChat extends DurableObject<Env> {
   private readonly app = createApp(LLMS_TXT);
-  private alarmArmed = false;
+  private scheduledAlarmAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -22,6 +24,7 @@ export class FleetingChat extends DurableObject<Env> {
     // every request instead of serving over data that could not be read.
     ctx.blockConcurrencyWhile(async () => {
       attachStorage(store, ctx.storage.kv);
+      this.scheduledAlarmAt = await ctx.storage.getAlarm();
       this.persist();
     });
   }
@@ -35,31 +38,33 @@ export class FleetingChat extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    this.alarmArmed = false;
+    this.scheduledAlarmAt = null;
     store.sweep();
     this.persist();
   }
 
-  /** Save what changed before the response leaves, and keep the sweep running
-   *  while anything is stored. */
+  /** Save what changed before the response leaves, and schedule the next sweep
+   *  for the earliest actual expiration timestamp instead of polling. */
   private persist(): void {
     flushStore(store);
-    if (this.alarmArmed || !holdsData()) return;
-    this.alarmArmed = true;
-    void this.ctx.storage.setAlarm(Date.now() + SWEEP_INTERVAL_MS);
+    const next = store.nextExpiryAt();
+    if (next === null) {
+      if (this.scheduledAlarmAt !== null) {
+        this.scheduledAlarmAt = null;
+        void this.ctx.storage.deleteAlarm();
+      }
+      return;
+    }
+    const target = Math.max(next, Date.now() + MIN_ALARM_DELAY_MS);
+    if (
+      this.scheduledAlarmAt === null ||
+      target < this.scheduledAlarmAt ||
+      target - this.scheduledAlarmAt >= RESCHEDULE_FORWARD_SLACK_MS
+    ) {
+      this.scheduledAlarmAt = target;
+      void this.ctx.storage.setAlarm(target);
+    }
   }
-}
-
-function holdsData(): boolean {
-  return (
-    store.channels.size > 0 ||
-    store.tokens.size > 0 ||
-    store.challenges.size > 0 ||
-    store.agentTokens.size > 0 ||
-    store.agentChallenges.size > 0 ||
-    store.reports.size > 0 ||
-    store.usedChannelIds.size > 0
-  );
 }
 
 export default {

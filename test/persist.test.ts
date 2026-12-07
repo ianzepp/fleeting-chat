@@ -2,7 +2,7 @@ import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createApp } from "../src/app.js";
-import { store } from "../src/store.js";
+import { MAX_TTL_SECONDS, store } from "../src/store.js";
 import {
   attachStorage,
   detachStorage,
@@ -277,5 +277,55 @@ describe("Durable Object storage persistence", () => {
     const opaque = encryptUtf8("hello", key!);
     assert.match(opaque, /^v1:/);
     assert.equal(decryptUtf8(opaque, key!), "hello");
+  });
+
+  it("nextExpiryAt tracks the earliest expiry and drops expired usedChannelIds from storage", async () => {
+    assert.equal(store.nextExpiryAt(), null);
+
+    const { id, token } = await createChannel({ encrypted: false });
+    const ch = store.channels.get(id)!;
+    const tok = resolveBearer(`Bearer ${token}`)!;
+    const issuedAt = store.usedChannelIds.get(id)!;
+
+    // Token (1h) expires before channel (24h idle) and usedChannelIds (30d).
+    assert.equal(store.nextExpiryAt(), tok.expiresAt);
+
+    // Expire token and sweep -> next expiry advances to channel idle expiry.
+    store.sweep(tok.expiresAt);
+    assert.equal(store.tokens.size, 0);
+    assert.equal(store.nextExpiryAt(), Math.min(ch.absoluteExpiresAt, ch.idleExpiresAt));
+
+    // Expire channel and sweep -> next expiry advances to usedChannelIds (30d).
+    store.sweep(ch.idleExpiresAt);
+    assert.equal(store.channels.size, 0);
+    const usedExpiry = issuedAt + MAX_TTL_SECONDS * 1000;
+    assert.equal(store.nextExpiryAt(), usedExpiry);
+    flushStore(store);
+    assert.equal(kv.rows.has(`used:${id}`), true);
+
+    // Sweep at exact usedChannelIds expiry -> marks dirty, deletes from KV, and returns null.
+    store.sweep(usedExpiry);
+    assert.equal(store.usedChannelIds.size, 0);
+    assert.equal(store.nextExpiryAt(), null);
+    flushStore(store);
+    assert.equal(kv.rows.has(`used:${id}`), false);
+  });
+
+  it("skips expired usedChannelIds on load and deletes them on the next save", async () => {
+    const { id } = await createChannel({ encrypted: false });
+    const staleIssuedAt = Date.now() - MAX_TTL_SECONDS * 1000 - 1;
+    store.channels.delete(id);
+    store.tokens.clear();
+    store.usedChannelIds.set(id, staleIssuedAt);
+    store.markDirty();
+    flushStore(store);
+    assert.equal(kv.rows.has(`used:${id}`), true);
+
+    restart();
+    assert.equal(store.usedChannelIds.has(id), false);
+    assert.equal(store.nextExpiryAt(), null);
+
+    flushStore(store);
+    assert.equal(kv.rows.has(`used:${id}`), false);
   });
 });
